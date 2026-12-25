@@ -13,6 +13,7 @@ ROOT = os.path.dirname(HERE)
 subprocess.run([sys.executable, "-m", "PyInstaller", "--noconfirm", "--onefile", "--console",
                 "--name", "QuickTransfer", "--icon", "icon.ico",
                 "--exclude-module", "tkinter", "--exclude-module", "_tkinter",
+                "--add-data", "qt_marker.txt" + os.pathsep + ".",   # 标记解压文件夹，供下次启动清理残留
                 "--distpath", "dist", "--workpath", "work", "--specpath", ".",
                 os.path.join(ROOT, "quicktransfer.py")], check=True, cwd=HERE)
 os.makedirs(os.path.join(ROOT, "发布"), exist_ok=True)

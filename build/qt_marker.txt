@@ -1,0 +1,1 @@
+QuickTransfer unpack marker: folders containing this file belong to 快传 and are safe to delete when not in use.

@@ -1337,8 +1337,67 @@ if(isLocal){
 """
 
 
+class Server(ThreadingHTTPServer):
+    # Windows 上 SO_REUSEADDR 会让第二个程序也绑定同一个端口（两个快传抢 8765，扫码进错门）；改成独占
+    allow_reuse_address = os.name != "nt"
+    daemon_threads = True
+
+    def server_bind(self):
+        if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
+def running_instance(port):
+    """本机这个端口上是不是已经开着一个快传（重复双击时直接打开它，而不是再开一个）"""
+    import http.client
+    try:
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=1.5)
+        c.request("GET", "/api/info")
+        r = c.getresponse()
+        ok = r.status == 200 and (r.getheader("Server") or "").startswith("QuickTransfer/")
+        r.read()
+        return ok
+    except Exception:
+        return False
+
+
+def clean_old_unpacks():
+    """exe 每次运行会把自身解压到系统临时文件夹（约 13MB），正常关闭时自动删除；
+    但被强制结束/断电时会留下。这里在启动时删掉以前留下的——只删带快传标记、且没有在运行的那些。"""
+    me = getattr(sys, "_MEIPASS", None)
+    if not me:
+        return
+    tmp = os.path.dirname(me)
+    try:
+        entries = list(os.scandir(tmp))
+    except OSError:
+        return
+    for e in entries:
+        try:
+            if (not e.is_dir() or not e.name.startswith("_MEI") or os.path.normcase(e.path) == os.path.normcase(me)
+                    or not os.path.isfile(os.path.join(e.path, "qt_marker.txt"))):
+                continue
+            # 判断是否还有快传在用它：正在运行的程序加载着 python3xx.dll，Windows 不允许删除 -> 删除失败就跳过。
+            # （不能用"改名"判断：文件被占用时文件夹照样能改名。）先试主 DLL，失败则什么都不动。
+            dlls = sorted((x for x in os.listdir(e.path) if x.lower().startswith("python3") and x.lower().endswith(".dll")),
+                          key=len, reverse=True)
+            for d in dlls:
+                os.remove(os.path.join(e.path, d))
+            shutil.rmtree(e.path, ignore_errors=True)
+        except OSError:
+            continue
+
+
 def main():
     global PORT
+    if running_instance(PORT) and "--dir" not in sys.argv:
+        print("  快传已经在运行了，直接打开它的页面。（这个窗口 3 秒后自动关闭）")
+        if "--no-browser" not in sys.argv:
+            webbrowser.open(f"http://127.0.0.1:{PORT}/")
+        time.sleep(3)
+        return
+    threading.Thread(target=clean_old_unpacks, daemon=True).start()
     # 保存位置：命令行 --dir 路径  >  上次在页面里选的  >  默认的「共享文件」
     want = None
     if "--dir" in sys.argv and sys.argv.index("--dir") + 1 < len(sys.argv):
@@ -1357,7 +1416,7 @@ def main():
     srv = None
     for p in range(PORT, PORT + 20):
         try:
-            srv = ThreadingHTTPServer(("0.0.0.0", p), Handler)
+            srv = Server(("0.0.0.0", p), Handler)
             PORT = p
             break
         except OSError:

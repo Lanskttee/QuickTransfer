@@ -5,7 +5,7 @@ a = Analysis(
     ['E:/QuickTransfer/quicktransfer.py'],
     pathex=[],
     binaries=[],
-    datas=[],
+    datas=[('qt_marker.txt', '.')],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},
