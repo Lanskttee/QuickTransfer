@@ -1,0 +1,18 @@
+# 运行时数据（访问令牌、文字记录、收到的文件）——绝不上传
+.data/
+共享文件/
+
+# 安卓签名密钥——泄露后别人可以冒充你发布"更新"，只在本机备份
+*.keystore
+*.jks
+
+# 构建产物（成品通过 GitHub Releases 发布，不放进代码库）
+build/venv/
+build/work/
+build/dist/
+android/out/
+发布/*.exe
+发布/*.apk
+发布/*.idsig
+__pycache__/
+*.pyc
