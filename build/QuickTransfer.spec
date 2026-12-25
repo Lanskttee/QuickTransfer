@@ -2,7 +2,7 @@
 
 
 a = Analysis(
-    ['../quicktransfer.py'],
+    ['E:/QuickTransfer/quicktransfer.py'],
     pathex=[],
     binaries=[],
     datas=[],

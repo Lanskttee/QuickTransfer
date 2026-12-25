@@ -17,10 +17,13 @@ import java.net.InetSocketAddress;
 import java.net.NetworkInterface;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Calendar;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Iterator;
@@ -33,6 +36,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.zip.CRC32;
 
 /**
  * 快传的 HTTP 服务（纯 Java，不依赖 Android API）。
@@ -61,6 +65,7 @@ public final class HttpServer {
     private String token;
     private final List<Map<String, Object>> texts = new ArrayList<>();
     private final Map<String, Object> meta = new LinkedHashMap<>();
+    private final Map<String, Object> crcs = new LinkedHashMap<>();   // 路径 -> [大小, 修改时间, crc32]，打包下载用
     private final Map<String, Upload> uploads = new HashMap<>();
     private final LinkedHashMap<String, String> finished = new LinkedHashMap<String, String>() {
         @Override protected boolean removeEldestEntry(Map.Entry<String, String> e) { return size() > 500; }
@@ -104,6 +109,7 @@ public final class HttpServer {
             if (t instanceof List) for (Object o : (List<Object>) t) if (o instanceof Map) texts.add((Map<String, Object>) o);
         } catch (Exception ignored) { }
         try { meta.putAll(Json.obj(readText(new File(data, "meta.json")))); } catch (Exception ignored) { }
+        try { crcs.putAll(Json.obj(readText(new File(data, "crc.json")))); } catch (Exception ignored) { }
         page = host.asset("index.html");
         cleanParts();
 
@@ -333,7 +339,7 @@ public final class HttpServer {
     private static void head(Req r, int code, String ctype, long len, Map<String, String> extra) throws IOException {
         StringBuilder sb = new StringBuilder();
         sb.append("HTTP/1.1 ").append(code).append(' ').append(reason(code)).append("\r\n");
-        sb.append("Server: QuickTransfer-Android/1.0\r\n");
+        sb.append("Server: QuickTransfer-Android/1.2\r\n");
         sb.append("Content-Type: ").append(ctype).append("\r\n");
         sb.append("Content-Length: ").append(len).append("\r\n");
         if (extra == null || !extra.containsKey("Cache-Control")) sb.append("Cache-Control: no-store\r\n");
@@ -490,6 +496,17 @@ public final class HttpServer {
             try {
                 switch (p) {
                     case "/api/upload": upload(r); return;
+                    case "/api/zip": {                   // 表单提交 names=[...]（JSON），返回 zip 下载
+                        String names = "[]";
+                        for (String kv : readBody(r, 8 << 20).split("&")) {
+                            int e = kv.indexOf('=');
+                            if (e > 0 && pct(kv.substring(0, e), true).equals("names")) names = pct(kv.substring(e + 1), true);
+                        }
+                        Object o = Json.parse(names);
+                        if (!(o instanceof List)) throw new IllegalArgumentException("names");
+                        sendZip(r, (List<?>) o);
+                        return;
+                    }
                     case "/api/upload/cancel": {
                         String id = str(Json.obj(readBody(r, 1 << 20)).get("id"));
                         synchronized (lock) {
@@ -680,6 +697,8 @@ public final class HttpServer {
             save("meta.json", meta);
         }
         host.onFileChanged(dest);
+        final File crcFile = dest;
+        pool.execute(() -> { try { fileCrc(crcFile); } catch (Exception ignored) { } });   // 先算好校验值，打包下载能立刻开始
         host.log("收到 " + fin + "（" + size + " 字节，来自 " + who + "）");
         send(r, 200, "application/json; charset=utf-8", finished.get(id).getBytes(StandardCharsets.UTF_8), null);
     }
@@ -792,6 +811,130 @@ public final class HttpServer {
                 if (n < 0) break;
                 r.out.write(buf, 0, n);
                 rem -= n;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ 多选打包下载（zip，不压缩，原样存储）
+    private static final long ZIP64_AT = Long.getLong("qt.zip64at", 0xFFFFFFFFL);   // 系统属性只供测试调小
+    private static final int ZIP_ATTR = (0100644 << 16) | 0x20;                    // 普通文件 rw-r--r-- + 存档属性
+
+    private static long num(Object o) { return o instanceof Number ? ((Number) o).longValue() : -1; }
+
+    /** 文件的 CRC32（zip 需要）；按 大小+修改时间 缓存，同一个文件只读一遍 */
+    private long fileCrc(File f) throws IOException {
+        String k = f.getAbsolutePath();
+        long size = f.length(), mt = f.lastModified();
+        synchronized (lock) {
+            Object c = crcs.get(k);
+            if (c instanceof List && ((List<?>) c).size() == 3) {
+                List<?> l = (List<?>) c;
+                if (num(l.get(0)) == size && num(l.get(1)) == mt) return num(l.get(2));
+            }
+        }
+        CRC32 crc = new CRC32();
+        try (FileInputStream in = new FileInputStream(f)) {
+            byte[] buf = new byte[1 << 20];
+            for (int n; (n = in.read(buf)) > 0; ) crc.update(buf, 0, n);
+        }
+        synchronized (lock) {
+            crcs.put(k, Arrays.<Object>asList(size, mt, crc.getValue()));
+            for (Iterator<String> it = crcs.keySet().iterator(); it.hasNext(); ) if (!new File(it.next()).exists()) it.remove();
+            save("crc.json", crcs);
+        }
+        return crc.getValue();
+    }
+
+    private static int[] dosTime(long ms) {
+        Calendar c = Calendar.getInstance();
+        c.setTimeInMillis(ms);
+        int y = Math.max(1980, Math.min(2107, c.get(Calendar.YEAR)));
+        return new int[]{(c.get(Calendar.HOUR_OF_DAY) << 11) | (c.get(Calendar.MINUTE) << 5) | (c.get(Calendar.SECOND) / 2),
+                ((y - 1980) << 9) | ((c.get(Calendar.MONTH) + 1) << 5) | c.get(Calendar.DAY_OF_MONTH)};
+    }
+
+    private static ByteBuffer le(int n) { return ByteBuffer.allocate(n).order(ByteOrder.LITTLE_ENDIAN); }
+
+    private static short u16(long v) { return (short) v; }
+
+    private static int u32(long v) { return (int) v; }
+
+    /** 事先算好总长度（浏览器能显示进度）；单个文件或总大小超过 4GB 时自动用 ZIP64 */
+    private void sendZip(Req r, List<?> names) throws IOException {
+        File dir = host.shareDir();
+        List<String> ok = new ArrayList<>();
+        for (Object o : names) {
+            String n = str(o);
+            if (!n.isEmpty() && validName(n) && !ok.contains(n) && new File(dir, n).isFile()) ok.add(n);
+        }
+        if (ok.isEmpty()) { text(r, 404, "没有可下载的文件（可能已被删除）"); return; }
+        List<Object> parts = new ArrayList<>();       // byte[] 或 Object[]{File, 大小}
+        ByteArrayOutputStream central = new ByteArrayOutputStream();
+        long off = 0;
+        for (String n : ok) {
+            File f = new File(dir, n);
+            long size = f.length(), crc = fileCrc(f);
+            byte[] nb = n.getBytes(StandardCharsets.UTF_8);
+            int[] dt = dosTime(f.lastModified());
+            boolean big = size >= ZIP64_AT;
+            int s32 = big ? -1 : u32(size);
+            ByteBuffer lb = le(30 + nb.length + (big ? 20 : 0));
+            lb.putInt(0x04034b50).putShort(u16(big ? 45 : 20)).putShort(u16(0x800)).putShort(u16(0))
+              .putShort(u16(dt[0])).putShort(u16(dt[1])).putInt(u32(crc)).putInt(s32).putInt(s32)
+              .putShort(u16(nb.length)).putShort(u16(big ? 20 : 0)).put(nb);
+            if (big) lb.putShort(u16(1)).putShort(u16(16)).putLong(size).putLong(size);
+            boolean bigOff = off >= ZIP64_AT;
+            int k = (big ? 2 : 0) + (bigOff ? 1 : 0);
+            int xlen = k > 0 ? 4 + 8 * k : 0;
+            ByteBuffer cb = le(46 + nb.length + xlen);
+            cb.putInt(0x02014b50).putShort(u16(45)).putShort(u16(k > 0 ? 45 : 20)).putShort(u16(0x800)).putShort(u16(0))
+              .putShort(u16(dt[0])).putShort(u16(dt[1])).putInt(u32(crc)).putInt(s32).putInt(s32)
+              .putShort(u16(nb.length)).putShort(u16(xlen)).putShort(u16(0)).putShort(u16(0)).putShort(u16(0))
+              .putInt(ZIP_ATTR).putInt(bigOff ? -1 : u32(off)).put(nb);
+            if (k > 0) {
+                cb.putShort(u16(1)).putShort(u16(8 * k));
+                if (big) cb.putLong(size).putLong(size);
+                if (bigOff) cb.putLong(off);
+            }
+            central.write(cb.array());
+            parts.add(lb.array());
+            parts.add(new Object[]{f, size});
+            off += lb.capacity() + size;
+        }
+        byte[] cd = central.toByteArray();
+        long cdOff = off, cdLen = cd.length, cnt = ok.size();
+        boolean z64 = cnt >= 0xFFFF || cdOff >= ZIP64_AT || cdLen >= ZIP64_AT;
+        ByteBuffer tb = le(cd.length + (z64 ? 76 : 0) + 22);
+        tb.put(cd);
+        if (z64) {
+            tb.putInt(0x06064b50).putLong(44).putShort(u16(45)).putShort(u16(45)).putInt(0).putInt(0)
+              .putLong(cnt).putLong(cnt).putLong(cdLen).putLong(cdOff);
+            tb.putInt(0x07064b50).putInt(0).putLong(cdOff + cdLen).putInt(1);
+        }
+        tb.putInt(0x06054b50).putShort(u16(0)).putShort(u16(0)).putShort(u16(Math.min(cnt, 0xFFFF))).putShort(u16(Math.min(cnt, 0xFFFF)))
+          .putInt(cdLen >= ZIP64_AT ? -1 : u32(cdLen)).putInt(cdOff >= ZIP64_AT ? -1 : u32(cdOff)).putShort(u16(0));
+        parts.add(tb.array());
+        long total = 0;
+        for (Object x : parts) total += x instanceof byte[] ? ((byte[]) x).length : (Long) ((Object[]) x)[1];
+
+        String stamp = new java.text.SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new java.util.Date());
+        Map<String, String> h = new LinkedHashMap<>();
+        h.put("Content-Disposition", "attachment; filename=\"QuickTransfer-" + stamp + ".zip\"; filename*=UTF-8''"
+                + urlEncode("快传-" + stamp + "-" + ok.size() + "个文件.zip"));
+        head(r, 200, "application/zip", total, h);
+        if ("HEAD".equals(r.method)) return;
+        byte[] buf = new byte[256 * 1024];
+        for (Object x : parts) {
+            if (x instanceof byte[]) { r.out.write((byte[]) x); continue; }
+            File f = (File) ((Object[]) x)[0];
+            long rem = (Long) ((Object[]) x)[1];
+            try (FileInputStream in = new FileInputStream(f)) {
+                while (rem > 0) {
+                    int n = in.read(buf, 0, (int) Math.min(buf.length, rem));
+                    if (n < 0) { r.close = true; throw new IOException("file shrank while zipping"); }
+                    r.out.write(buf, 0, n);
+                    rem -= n;
+                }
             }
         }
     }

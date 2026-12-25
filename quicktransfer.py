@@ -4,20 +4,46 @@
 快传 QuickTransfer —— 局域网内 安卓 / iPhone / Windows 互传文件
 只用 Python 标准库；手机端只需浏览器（扫码打开），原文件字节直传，无压缩无损。
 """
-import os, re, sys, json, time, queue, socket, secrets, threading, mimetypes, shutil, webbrowser
+import os, re, sys, json, time, queue, socket, struct, zlib, secrets, threading, mimetypes, shutil, webbrowser
 import urllib.parse
 from http import cookies
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-# 打包成 exe 后，数据放在 exe 旁边（而不是临时解压目录）
-BASE = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
-DATA = os.path.join(BASE, ".data")             # token / 设置 / 文字记录 / 来源信息
-DEFAULT_SHARE = os.path.join(BASE, "共享文件")
 PORT = 8765
 CHUNK = 1024 * 1024
 RESERVE = 200 * 1024 * 1024                    # 磁盘至少留 200MB
+ZIP64_AT = int(os.environ.get("QT_ZIP64_AT") or 0xFFFFFFFF)   # 超过 4GB 用 ZIP64（环境变量只供测试调小）
+
+
+def _writable(d):
+    try:
+        os.makedirs(d, exist_ok=True)
+        p = os.path.join(d, f".probe-{secrets.token_hex(3)}")
+        open(p, "wb").close()
+        os.remove(p)
+        return True
+    except OSError:
+        return False
+
+
+# 打包成 exe 后，数据放在 exe 旁边（而不是临时解压目录）。
+# exe 放在不能写入的地方（如 Program Files、只读U盘）时，改用 用户目录，保证在任何电脑上都能直接运行。
+BASE = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
+if _writable(BASE):
+    DATA = os.path.join(BASE, ".data")         # token / 设置 / 文字记录 / 来源信息
+    DEFAULT_SHARE = os.path.join(BASE, "共享文件")
+else:
+    DATA = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "QuickTransfer")
+    DEFAULT_SHARE = os.path.join(os.path.expanduser("~"), "Downloads", "快传")
+FALLBACK_SHARE = os.path.join(os.path.expanduser("~"), "Downloads", "快传")
 
 os.makedirs(DATA, exist_ok=True)
+if os.name == "nt" and os.path.basename(DATA) == ".data":
+    try:
+        import ctypes
+        ctypes.windll.kernel32.SetFileAttributesW(DATA, 0x2)   # 隐藏 .data，用户只看到 exe 和「共享文件」
+    except Exception:
+        pass
 LOCK = threading.Lock()
 
 
@@ -46,6 +72,7 @@ else:
 TEXTS = _load("texts.json", [])   # [{id,text,from,t}]
 META = _load("meta.json", {})     # 完整路径 -> {from,t}
 CONFIG = _load("config.json", {})
+CRCS = _load("crc.json", {})      # 完整路径 -> [大小, 修改时间ns, crc32]，打包下载要用
 UPLOADS = {}                      # 上传 id -> 正在进行的分块上传
 FINISHED = {}                     # 最近传完的上传 id -> 结果（防止重复）
 SHARE = DEFAULT_SHARE
@@ -419,6 +446,84 @@ def list_files():
     return out
 
 
+# ---------------------------------------------------------------- 打包下载（zip，不压缩，原样存储）
+def file_crc(path, st=None):
+    """文件的 CRC32（zip 需要）；按 大小+修改时间 缓存，同一个文件只读一遍"""
+    st = st or os.stat(path)
+    k, sig = os.path.normcase(os.path.abspath(path)), [st.st_size, st.st_mtime_ns]
+    with LOCK:
+        c = CRCS.get(k)
+    if c and c[:2] == sig:
+        return c[2]
+    crc = 0
+    with open(path, "rb") as f:
+        while True:
+            b = f.read(4 * CHUNK)
+            if not b:
+                break
+            crc = zlib.crc32(b, crc)
+    with LOCK:
+        CRCS[k] = sig + [crc]
+        for gone in [x for x in CRCS if not os.path.exists(x)]:
+            CRCS.pop(gone)
+        _save("crc.json", CRCS)
+    return crc
+
+
+def crc_later(path):
+    """收到文件后在后台先算好校验值，之后打包下载可以立刻开始"""
+    def run():
+        try:
+            file_crc(path)
+        except OSError:
+            pass
+    threading.Thread(target=run, daemon=True).start()
+
+
+ZIP_ATTR = (0o100644 << 16) | 0x20   # 普通文件 rw-r--r-- + 存档属性；为 0 时部分解压工具（libarchive）会报错
+
+
+def _dos_time(ts):
+    t = time.localtime(ts)
+    y = min(max(t.tm_year, 1980), 2107)
+    return (t.tm_hour << 11) | (t.tm_min << 5) | (t.tm_sec // 2), ((y - 1980) << 9) | (t.tm_mon << 5) | t.tm_mday
+
+
+def zip_plan(folder, names):
+    """规划一个不压缩的 zip：返回 (总字节数, 段列表)，段是 bytes 或 (文件路径, 大小)。
+    事先算好总长度，浏览器能显示下载进度；单个文件或总大小超过 4GB 时自动用 ZIP64。"""
+    parts, central, off = [], [], 0
+    for n in names:
+        p = os.path.join(folder, n)
+        st = os.stat(p)
+        size, crc = st.st_size, file_crc(p, st)
+        nb = n.encode("utf-8")
+        tm, dt = _dos_time(st.st_mtime)
+        big = size >= ZIP64_AT
+        s32 = 0xFFFFFFFF if big else size
+        lx = struct.pack("<HHQQ", 1, 16, size, size) if big else b""
+        local = struct.pack("<IHHHHHIIIHH", 0x04034B50, 45 if big else 20, 0x800, 0, tm, dt, crc,
+                            s32, s32, len(nb), len(lx)) + nb + lx
+        z = ([size, size] if big else []) + ([off] if off >= ZIP64_AT else [])
+        cx = struct.pack("<HH", 1, 8 * len(z)) + struct.pack(f"<{len(z)}Q", *z) if z else b""
+        central.append(struct.pack("<IHHHHHHIIIHHHHHII", 0x02014B50, 45, 45 if z else 20, 0x800, 0, tm, dt, crc,
+                                   s32, s32, len(nb), len(cx), 0, 0, 0, ZIP_ATTR,
+                                   0xFFFFFFFF if off >= ZIP64_AT else off) + nb + cx)
+        parts += [local, (p, size)]
+        off += len(local) + size
+    cd = b"".join(central)
+    cd_off, cd_len, cnt = off, len(cd), len(names)
+    tail = cd
+    if cnt >= 0xFFFF or cd_off >= ZIP64_AT or cd_len >= ZIP64_AT:
+        tail += struct.pack("<IQHHIIQQQQ", 0x06064B50, 44, 45, 45, 0, 0, cnt, cnt, cd_len, cd_off)
+        tail += struct.pack("<IIQI", 0x07064B50, 0, cd_off + cd_len, 1)
+    tail += struct.pack("<IHHHHIIH", 0x06054B50, 0, 0, min(cnt, 0xFFFF), min(cnt, 0xFFFF),
+                        0xFFFFFFFF if cd_len >= ZIP64_AT else cd_len,
+                        0xFFFFFFFF if cd_off >= ZIP64_AT else cd_off, 0)
+    parts.append(tail)
+    return sum(len(x) if isinstance(x, bytes) else x[1] for x in parts), parts
+
+
 def fmt_size(n):
     for u in ("B", "KB", "MB", "GB"):
         if n < 1024 or u == "GB":
@@ -429,7 +534,7 @@ def fmt_size(n):
 # ---------------------------------------------------------------- HTTP
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    server_version = "QuickTransfer/1.1"
+    server_version = "QuickTransfer/1.2"
     timeout = 60    # 连接 60 秒没有任何数据就断开（断网后能尽快续传）
 
     def log_message(self, *a):
@@ -529,6 +634,15 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if u.path == "/api/upload":
                 return self.upload(q)
+            if u.path == "/api/zip":                 # 表单提交 names=[...]（JSON），返回 zip 下载
+                n = int(self.headers.get("Content-Length") or 0)
+                if n > 8 * 1024 * 1024:
+                    raise ValueError("too large")
+                form = urllib.parse.parse_qs(self.rfile.read(n).decode("utf-8", "replace"))
+                names = json.loads(form.get("names", ["[]"])[0])
+                if not isinstance(names, list):
+                    raise ValueError("names")
+                return self.send_zip(names)
             if u.path == "/api/upload/cancel":
                 uid = str(self.read_json().get("id", ""))
                 with LOCK:
@@ -723,6 +837,7 @@ class Handler(BaseHTTPRequestHandler):
                 FINISHED.pop(next(iter(FINISHED)))
             META[_key(up["dir"], final)] = {"from": who, "t": time.time()}
             _save("meta.json", META)
+        crc_later(os.path.join(up["dir"], final))
         print(f"  ← 收到 {final}  ({fmt_size(size)}，来自 {who})")
         self.json({"size": size, "done": True, "name": final})
 
@@ -771,6 +886,44 @@ class Handler(BaseHTTPRequestHandler):
                         break
                     self.wfile.write(chunk)
                     remaining -= len(chunk)
+        except (ConnectionError, OSError):
+            self.close_connection = True
+
+    # --- 多选打包下载
+    def send_zip(self, names):
+        folder = SHARE
+        ok = []
+        for n in names:
+            if (isinstance(n, str) and n and n not in ok and "/" not in n and "\\" not in n
+                    and not n.startswith(".") and os.path.isfile(os.path.join(folder, n))):
+                ok.append(n)
+        if not ok:
+            return self.send(404, "没有可下载的文件（可能已被删除）")
+        try:
+            total, parts = zip_plan(folder, ok)
+        except OSError as e:
+            return self.send(500, f"打包失败：{e}")
+        zname = time.strftime("快传-%Y%m%d-%H%M%S") + f"-{len(ok)}个文件.zip"
+        self.send_response(200)
+        self.send_header("Content-Type", "application/zip")
+        self.send_header("Content-Length", str(total))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Disposition", time.strftime('attachment; filename="QuickTransfer-%Y%m%d-%H%M%S.zip"; ')
+                         + f"filename*=UTF-8''{urllib.parse.quote(zname)}")
+        self.end_headers()
+        try:
+            for x in parts:
+                if isinstance(x, bytes):
+                    self.wfile.write(x)
+                    continue
+                p, rem = x
+                with open(p, "rb") as f:
+                    while rem > 0:
+                        b = f.read(min(4 * CHUNK, rem))
+                        if not b:
+                            raise OSError("file shrank while zipping")
+                        self.wfile.write(b)
+                        rem -= len(b)
         except (ConnectionError, OSError):
             self.close_connection = True
 
@@ -837,6 +990,17 @@ textarea{width:100%;min-height:76px;resize:vertical;border:1px solid var(--line)
 .list{margin:0;padding:0;list-style:none}
 .item{display:flex;align-items:center;gap:12px;padding:10px 0;border-top:1px solid var(--line)}
 .item:first-child{border-top:0}
+#files .item{padding:10px 8px;margin:0 -8px;border-radius:10px}
+#files .item.sel{background:var(--acc2)}
+#files .meta{cursor:pointer}
+.ck{flex:none;width:22px;height:22px;margin:0;accent-color:var(--acc);cursor:pointer}
+@media (max-width:520px){#files .rowdel{display:none}#files .item{gap:10px}#files .ico{width:40px;height:40px}}   /* 手机上：勾选后用底部栏删除，给文件名留出空间 */
+#selbar{position:fixed;left:0;right:0;bottom:0;z-index:5;background:var(--card);border-top:1px solid var(--line);box-shadow:0 -6px 20px rgba(0,0,0,.08);padding:10px 14px calc(10px + env(safe-area-inset-bottom))}
+#selbar>div{max-width:880px;margin:0 auto;display:flex;align-items:center;gap:8px}
+#selInfo{flex:1;min-width:0;font-size:13px;color:var(--sub);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#selInfo b{color:var(--ink);font-size:15px}
+body.selecting .wrap{padding-bottom:calc(100px + env(safe-area-inset-bottom))}
+body.selecting #toast{bottom:calc(84px + env(safe-area-inset-bottom))}
 .ico{flex:none;width:44px;height:44px;border-radius:9px;background:var(--acc2);color:var(--acc);display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:700;overflow:hidden}
 .ico img{width:100%;height:100%;object-fit:cover}
 .meta{flex:1;min-width:0}
@@ -899,12 +1063,18 @@ textarea{width:100%;min-height:76px;resize:vertical;border:1px solid var(--line)
       </div>
 
       <div class="card">
-        <h2><span>共享文件 <span id="count"></span></span></h2>
+        <h2><span>共享文件 <span id="count"></span></span><button class="ghost sm hide" id="selAll">全选</button></h2>
         <ul class="list" id="files"></ul>
       </div>
     </div>
   </div>
 </div>
+<div id="selbar" class="hide"><div>
+  <div id="selInfo"></div>
+  <button class="ghost sm" id="selNone">取消</button>
+  <button class="danger sm" id="selDel">删除</button>
+  <button class="sm" id="selDl">下载</button>
+</div></div>
 <div id="toast"></div>
 
 <script>
@@ -927,10 +1097,12 @@ function post(url, obj){ return fetch(url,{method:'POST',headers:{'Content-Type'
 
 // 两次点击确认删除（避免弹窗）
 function armButton(btn, action){
+  let t;
   btn.addEventListener('click', () => {
-    if(btn.classList.contains('armed')){ action(); return; }
-    btn.classList.add('armed'); btn.textContent='确认';
-    setTimeout(()=>{ btn.classList.remove('armed'); btn.textContent='删除'; }, 2500);
+    const label=btn.dataset.label||btn.textContent;
+    if(btn.classList.contains('armed')){ clearTimeout(t); btn.classList.remove('armed'); btn.textContent=label; action(); return; }
+    btn.dataset.label=label; btn.classList.add('armed'); btn.textContent='确认';
+    t=setTimeout(()=>{ btn.classList.remove('armed'); btn.textContent=label; }, 4000);
   });
 }
 
@@ -955,9 +1127,12 @@ async function refresh(){
 }
 function render(st){
   const fl=$('#files'); fl.replaceChildren();
+  files=st.files;
   $('#count').textContent = st.files.length ? '· '+st.files.length : '';
   if(!st.files.length) fl.append(el('li',{class:'empty'},'还没有文件'));
   for(const f of st.files){
+    const ck=el('input',{type:'checkbox',class:'ck','aria-label':'选择 '+f.name});
+    ck.addEventListener('change',()=>{ ck.checked? sel.add(f.name) : sel.delete(f.name); selUpdate(); });
     const href='/d/'+encodeURIComponent(f.name);
     const ext=(f.name.split('.').pop()||'').slice(0,4).toUpperCase();
     const ico=el('div',{class:'ico'});
@@ -966,11 +1141,15 @@ function render(st){
     const acts=el('div',{class:'acts'});
     if(PREVIEW.test(f.name)) acts.append(el('a',{class:'btn ghost sm',href:href+'?inline=1&v='+f.t,target:'_blank'},'打开'));
     if(!(isLocal && platform==='android')) acts.append(el('a',{class:'btn sm',href:href,download:f.name},'下载'));
-    const del=el('button',{class:'danger sm'},'删除');
+    const del=el('button',{class:'danger sm rowdel'},'删除');
     armButton(del, async()=>{ await post('/api/delete',{name:f.name}); refresh(); });
     acts.append(del);
-    fl.append(el('li',{class:'item'}, ico, el('div',{class:'meta'}, el('div',{class:'n',title:f.name},f.name), el('div',{class:'s'}, fmtSize(f.size)+' · '+f.from+' · '+fmtTime(f.t))), acts));
+    const meta=el('div',{class:'meta',onclick:()=>{ sel.has(f.name)? sel.delete(f.name) : sel.add(f.name); selUpdate(); }},
+      el('div',{class:'n',title:f.name},f.name), el('div',{class:'s'}, fmtSize(f.size)+' · '+f.from+' · '+fmtTime(f.t)));
+    const li=el('li',{class:'item'}, ck, ico, meta, acts); li.dataset.n=f.name;
+    fl.append(li);
   }
+  selUpdate();
   const tl=$('#texts'); tl.replaceChildren();
   for(const t of st.texts){
     const del=el('button',{class:'danger sm'},'删除');
@@ -982,6 +1161,40 @@ function render(st){
 }
 setInterval(refresh, 2000);
 document.addEventListener('visibilitychange', ()=>{ if(!document.hidden) refresh(); });
+
+// ---------- 多选：全选 / 打包下载 / 批量删除
+let files=[]; const sel=new Set(); let leaving=false;
+function selUpdate(){
+  const names=new Set(files.map(f=>f.name));
+  for(const n of [...sel]) if(!names.has(n)) sel.delete(n);          // 已被删掉的文件自动取消选择
+  document.querySelectorAll('#files .item').forEach(li=>{ if(!li.dataset.n) return;
+    const on=sel.has(li.dataset.n); li.classList.toggle('sel',on); li.querySelector('.ck').checked=on; });
+  const n=sel.size, bytes=files.reduce((a,f)=>a+(sel.has(f.name)?f.size:0),0);
+  $('#selAll').classList.toggle('hide', !files.length);
+  $('#selAll').textContent = n && n===files.length ? '取消全选' : '全选';
+  $('#selbar').classList.toggle('hide', !n); document.body.classList.toggle('selecting', !!n);
+  $('#selInfo').replaceChildren('已选 ', el('b',{},String(n)), ' 个 · '+fmtSize(bytes));
+  $('#selDl').classList.toggle('hide', isLocal && platform==='android');   // 本机就是安卓：文件已经在手机上了
+  $('#selDl').textContent = n>1 ? '打包下载' : '下载';
+}
+$('#selAll').onclick=()=>{ if(sel.size===files.length) sel.clear(); else files.forEach(f=>sel.add(f.name)); selUpdate(); };
+$('#selNone').onclick=()=>{ sel.clear(); selUpdate(); };
+armButton($('#selDel'), async()=>{
+  const list=[...sel]; let done=0;
+  for(const n of list){ try{ if((await post('/api/delete',{name:n})).ok) done++; }catch(e){} }
+  sel.clear(); toast('已删除 '+done+' 个文件'); last=''; refresh();
+});
+$('#selDl').onclick=()=>{
+  const list=files.filter(f=>sel.has(f.name)).map(f=>f.name);
+  if(!list.length) return;
+  if(list.length===1){ const a=el('a',{href:'/d/'+encodeURIComponent(list[0]),download:list[0]}); document.body.append(a); a.click(); a.remove(); return; }
+  // 多个文件：服务器现场打包成一个 zip（不压缩，原样存储），iPhone 在「文件」App 里点一下就能解开
+  const fm=el('form',{method:'POST',action:'/api/zip'}); const inp=el('input',{type:'hidden',name:'names'});
+  inp.value=JSON.stringify(list); fm.append(inp); document.body.append(fm);
+  leaving=true; setTimeout(()=>leaving=false, 3000);
+  fm.submit(); fm.remove();
+  toast('正在打包 '+list.length+' 个文件，马上开始下载…');
+};
 refresh();
 
 // ---------- 上传
@@ -1064,7 +1277,7 @@ async function upload(j){
     }
   }
 }
-window.addEventListener('beforeunload', e=>{ if(active||queue.length){ e.preventDefault(); e.returnValue=''; } });
+window.addEventListener('beforeunload', e=>{ if((active||queue.length) && !leaving){ e.preventDefault(); e.returnValue=''; } });
 $('#pick').addEventListener('change', e=>{ addFiles(e.target.files); e.target.value=''; });
 
 const drop=$('#drop');
@@ -1130,14 +1343,17 @@ def main():
     want = None
     if "--dir" in sys.argv and sys.argv.index("--dir") + 1 < len(sys.argv):
         want = sys.argv[sys.argv.index("--dir") + 1]
-    for cand, save in ((want, True), (CONFIG.get("share_dir"), False), (DEFAULT_SHARE, False)):
+    # 上次选的位置在拔掉的U盘/移动硬盘上时，自动退回默认位置（不改动设置，插回去下次照常使用）
+    for cand, save in ((want, True), (CONFIG.get("share_dir"), False), (DEFAULT_SHARE, False), (FALLBACK_SHARE, False)):
         if not cand:
             continue
         try:
             set_share(cand, save)
             break
         except OSError as e:
-            print(f"  无法使用文件夹 {cand}：{e}")
+            print(f"  无法使用文件夹 {cand}（{e.strerror or e}），换一个位置")
+    else:
+        raise SystemExit("找不到可以保存文件的文件夹，请把快传放到「桌面」或「下载」文件夹里再运行。")
     srv = None
     for p in range(PORT, PORT + 20):
         try:
@@ -1147,7 +1363,7 @@ def main():
         except OSError:
             continue
     if srv is None:
-        print("端口都被占用了"); sys.exit(1)
+        raise SystemExit(f"端口 {PORT}~{PORT + 19} 都被占用了，可能已经开着一个快传，请先关掉它。")
     srv.daemon_threads = True
     ips = lan_ips()
     print("=" * 56)
@@ -1167,4 +1383,16 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (SystemExit, Exception) as e:
+        # 双击 exe 运行时，出错窗口会一闪而过；停下来让用户看清原因
+        if isinstance(e, SystemExit) and e.code in (None, 0):
+            raise
+        print("\n  快传 出错了：", e if isinstance(e, SystemExit) else repr(e))
+        if getattr(sys, "frozen", False):
+            try:
+                input("  按回车键关闭…")
+            except Exception:
+                pass
+        sys.exit(1)
