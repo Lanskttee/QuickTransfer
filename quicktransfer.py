@@ -73,6 +73,7 @@ TEXTS = _load("texts.json", [])   # [{id,text,from,t}]
 META = _load("meta.json", {})     # 完整路径 -> {from,t}
 CONFIG = _load("config.json", {})
 CRCS = _load("crc.json", {})      # 完整路径 -> [大小, 修改时间ns, crc32]，打包下载要用
+LINKS = _load("links.json", {})   # 显示名 -> {path, t}：电脑上直接分享的原文件（不复制）
 UPLOADS = {}                      # 上传 id -> 正在进行的分块上传
 FINISHED = {}                     # 最近传完的上传 id -> 结果（防止重复）
 SHARE = DEFAULT_SHARE
@@ -410,9 +411,119 @@ def safe_name(n):
 def unique_name(folder, n):
     root, ext = os.path.splitext(n)
     cand, i = n, 1
-    while os.path.exists(os.path.join(folder, cand)):
+    while os.path.exists(os.path.join(folder, cand)) or cand in LINKS:
         cand = f"{root} ({i}){ext}"; i += 1
     return cand
+
+
+# ---------------------------------------------------------------- 电脑上直接分享原文件（不复制）
+def file_path(name):
+    """列表里的名字 -> 实际文件路径：先找保存文件夹，再找「原位置分享」的文件；找不到返回 None"""
+    if not name or "/" in name or "\\" in name or name.startswith("."):
+        return None
+    p = os.path.join(SHARE, name)
+    if os.path.isfile(p):
+        return p
+    lp = LINKS.get(name, {}).get("path")
+    return lp if lp and os.path.isfile(lp) else None
+
+
+def add_links(paths):
+    """把电脑上的文件按原位置加入分享列表（不复制，不占额外空间）；同一个文件不会重复加"""
+    added = []
+    with LOCK:
+        have = {os.path.normcase(v["path"]): k for k, v in LINKS.items()}
+        for p in paths:
+            p = os.path.abspath(p)
+            if not os.path.isfile(p):
+                continue
+            if os.path.normcase(p) in have:
+                added.append(have[os.path.normcase(p)])
+                continue
+            name = unique_name(SHARE, os.path.basename(p))
+            LINKS[name] = {"path": p, "t": time.time()}
+            have[os.path.normcase(p)] = name
+            added.append(name)
+        _save("links.json", LINKS)
+    for n in added:
+        crc_later(LINKS[n]["path"])
+    return added
+
+
+def pick_files():
+    """弹出 Windows 自带的「打开文件」窗口（可多选），返回选中文件的完整路径"""
+    import ctypes
+    from ctypes import wintypes
+    user32, comdlg32, ole32 = ctypes.windll.user32, ctypes.windll.comdlg32, ctypes.windll.ole32
+
+    class OPENFILENAMEW(ctypes.Structure):
+        _fields_ = [("lStructSize", wintypes.DWORD), ("hwndOwner", wintypes.HWND), ("hInstance", wintypes.HINSTANCE),
+                    ("lpstrFilter", wintypes.LPCWSTR), ("lpstrCustomFilter", wintypes.LPWSTR),
+                    ("nMaxCustFilter", wintypes.DWORD), ("nFilterIndex", wintypes.DWORD),
+                    ("lpstrFile", wintypes.LPWSTR), ("nMaxFile", wintypes.DWORD),
+                    ("lpstrFileTitle", wintypes.LPWSTR), ("nMaxFileTitle", wintypes.DWORD),
+                    ("lpstrInitialDir", wintypes.LPCWSTR), ("lpstrTitle", wintypes.LPCWSTR),
+                    ("Flags", wintypes.DWORD), ("nFileOffset", wintypes.WORD), ("nFileExtension", wintypes.WORD),
+                    ("lpstrDefExt", wintypes.LPCWSTR), ("lCustData", wintypes.LPARAM), ("lpfnHook", ctypes.c_void_p),
+                    ("lpTemplateName", wintypes.LPCWSTR), ("pvReserved", ctypes.c_void_p),
+                    ("dwReserved", wintypes.DWORD), ("FlagsEx", wintypes.DWORD)]
+
+    user32.CreateWindowExW.restype = wintypes.HWND
+    user32.CreateWindowExW.argtypes = [wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD, ctypes.c_int,
+                                       ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.HWND, wintypes.HMENU,
+                                       wintypes.HINSTANCE, wintypes.LPVOID]
+    user32.DestroyWindow.argtypes = [wintypes.HWND]
+    comdlg32.GetOpenFileNameW.argtypes = [ctypes.POINTER(OPENFILENAMEW)]
+    # 一个看不见的「置顶」小窗口做主人，选择窗口就会出现在浏览器前面，不会被挡住
+    cx, cy = user32.GetSystemMetrics(0) // 2, user32.GetSystemMetrics(1) // 2
+    owner = user32.CreateWindowExW(0x8 | 0x80, "STATIC", "快传", 0x80000000, cx, cy, 0, 0, None, None, None, None)
+    N = 1 << 16
+    buf = ctypes.create_unicode_buffer(N)
+    ofn = OPENFILENAMEW()
+    ofn.lStructSize = ctypes.sizeof(OPENFILENAMEW)
+    ofn.hwndOwner = owner
+    ofn.lpstrFile = ctypes.cast(buf, wintypes.LPWSTR)
+    ofn.nMaxFile = N
+    ofn.lpstrTitle = "选择要发给手机的文件（可以多选；直接分享原文件，不会复制）"
+    ofn.Flags = 0x200 | 0x80000 | 0x1000 | 0x800 | 0x8   # 多选 | 新样式 | 文件必须存在 | 路径必须存在 | 不改当前目录
+    ole32.CoInitialize(None)
+    try:
+        ok = comdlg32.GetOpenFileNameW(ctypes.byref(ofn))
+    finally:
+        ole32.CoUninitialize()
+        if owner:
+            user32.DestroyWindow(owner)
+    if not ok:
+        return []
+    parts = ctypes.wstring_at(ctypes.addressof(buf), N).split("\0")
+    parts = parts[:parts.index("")] if "" in parts else parts
+    if len(parts) == 1:
+        return parts
+    return [os.path.join(parts[0], f) for f in parts[1:]]
+
+
+def clear_all():
+    """用完清空：删除快传收到/发出的文件和全部文字记录。
+    只删快传自己放进来的文件（有来源记录的）；「原位置分享」的只取消分享，电脑上的原文件不动；
+    用户自己放进保存文件夹的其他文件也不动。"""
+    files = list_files()
+    n = size = 0
+    with LOCK:
+        for f in files:
+            if f["kind"] == "recv":
+                try:
+                    os.remove(os.path.join(SHARE, f["name"]))
+                    n += 1; size += f["size"]
+                except OSError:
+                    continue
+                META.pop(_key(SHARE, f["name"]), None)
+            elif f["kind"] == "link":
+                n += 1
+        LINKS.clear()
+        texts = len(TEXTS)
+        TEXTS.clear()
+        _save("meta.json", META); _save("links.json", LINKS); _save("texts.json", TEXTS)
+    return {"files": n, "bytes": size, "texts": texts}
 
 
 def device_of(ua):
@@ -441,7 +552,17 @@ def list_files():
             continue
         added = st.st_ctime if os.name == "nt" else st.st_mtime
         out.append({"name": e.name, "size": st.st_size, "t": added,
-                    "from": META.get(_key(folder, e.name), {}).get("from", "电脑")})
+                    "from": META.get(_key(folder, e.name), {}).get("from", "电脑"),
+                    "kind": "recv" if _key(folder, e.name) in META else "other"})
+    names = {f["name"] for f in out}
+    for n, ln in list(LINKS.items()):          # 原位置分享的文件（原文件被移走/所在U盘拔掉时暂不显示）
+        if n in names:
+            continue
+        try:
+            st = os.stat(ln["path"])
+        except OSError:
+            continue
+        out.append({"name": n, "size": st.st_size, "t": ln["t"], "from": "电脑原文件", "kind": "link"})
     out.sort(key=lambda f: f["t"], reverse=True)
     return out
 
@@ -489,12 +610,11 @@ def _dos_time(ts):
     return (t.tm_hour << 11) | (t.tm_min << 5) | (t.tm_sec // 2), ((y - 1980) << 9) | (t.tm_mon << 5) | t.tm_mday
 
 
-def zip_plan(folder, names):
+def zip_plan(items):
     """规划一个不压缩的 zip：返回 (总字节数, 段列表)，段是 bytes 或 (文件路径, 大小)。
     事先算好总长度，浏览器能显示下载进度；单个文件或总大小超过 4GB 时自动用 ZIP64。"""
     parts, central, off = [], [], 0
-    for n in names:
-        p = os.path.join(folder, n)
+    for n, p in items:
         st = os.stat(p)
         size, crc = st.st_size, file_crc(p, st)
         nb = n.encode("utf-8")
@@ -512,7 +632,7 @@ def zip_plan(folder, names):
         parts += [local, (p, size)]
         off += len(local) + size
     cd = b"".join(central)
-    cd_off, cd_len, cnt = off, len(cd), len(names)
+    cd_off, cd_len, cnt = off, len(cd), len(items)
     tail = cd
     if cnt >= 0xFFFF or cd_off >= ZIP64_AT or cd_len >= ZIP64_AT:
         tail += struct.pack("<IQHHIIQQQQ", 0x06064B50, 44, 45, 45, 0, 0, cnt, cnt, cd_len, cd_off)
@@ -664,7 +784,27 @@ class Handler(BaseHTTPRequestHandler):
                     os.remove(p)
                     with LOCK:
                         META.pop(_key(folder, name), None); _save("meta.json", META)
+                elif name in LINKS:                  # 原位置分享：只从列表移除，电脑上的原文件不动
+                    with LOCK:
+                        LINKS.pop(name, None); _save("links.json", LINKS)
                 return self.json({"ok": True})
+            if u.path == "/api/clear":
+                self.read_json()
+                res = clear_all()
+                print(f"  已清空：{res['files']} 个文件，{res['texts']} 条文字")
+                return self.json({"ok": True, **res})
+            if u.path == "/api/pick-files" and self.is_local():
+                self.read_json()
+                if not DIALOG_LOCK.acquire(blocking=False):
+                    return self.json({"ok": False, "error": "选择窗口已经打开了"})
+                try:
+                    picked = pick_files()
+                finally:
+                    DIALOG_LOCK.release()
+                added = add_links(picked)
+                if added:
+                    print(f"  → 分享 {len(added)} 个电脑上的文件（原位置，不复制）")
+                return self.json({"ok": True, "added": added})
             if u.path == "/api/text":
                 text = str(self.read_json().get("text", ""))
                 if text.strip():
@@ -843,10 +983,8 @@ class Handler(BaseHTTPRequestHandler):
 
     # --- 下载：支持断点续传/视频拖动（Range）
     def download(self, name, inline):
-        if not name or "/" in name or "\\" in name or name.startswith("."):
-            return self.send(404, "not found")
-        p = os.path.join(SHARE, name)
-        if not os.path.isfile(p):
+        p = file_path(name)
+        if not p:
             return self.send(404, "not found")
         size = os.path.getsize(p)
         start, end, code = 0, size - 1, 200
@@ -891,16 +1029,15 @@ class Handler(BaseHTTPRequestHandler):
 
     # --- 多选打包下载
     def send_zip(self, names):
-        folder = SHARE
-        ok = []
+        ok, seen = [], set()
         for n in names:
-            if (isinstance(n, str) and n and n not in ok and "/" not in n and "\\" not in n
-                    and not n.startswith(".") and os.path.isfile(os.path.join(folder, n))):
-                ok.append(n)
+            p = file_path(n) if isinstance(n, str) and n not in seen else None
+            if p:
+                seen.add(n); ok.append((n, p))
         if not ok:
             return self.send(404, "没有可下载的文件（可能已被删除）")
         try:
-            total, parts = zip_plan(folder, ok)
+            total, parts = zip_plan(ok)
         except OSError as e:
             return self.send(500, f"打包失败：{e}")
         zname = time.strftime("快传-%Y%m%d-%H%M%S") + f"-{len(ok)}个文件.zip"
@@ -1001,6 +1138,8 @@ textarea{width:100%;min-height:76px;resize:vertical;border:1px solid var(--line)
 #selInfo b{color:var(--ink);font-size:15px}
 body.selecting .wrap{padding-bottom:calc(100px + env(safe-area-inset-bottom))}
 body.selecting #toast{bottom:calc(84px + env(safe-area-inset-bottom))}
+.hint{margin:0 0 12px;color:var(--sub);font-size:13px}
+#clearAll{border:1px solid var(--line);padding:9px 22px}
 .ico{flex:none;width:44px;height:44px;border-radius:9px;background:var(--acc2);color:var(--acc);display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:700;overflow:hidden}
 .ico img{width:100%;height:100%;object-fit:cover}
 .meta{flex:1;min-width:0}
@@ -1041,7 +1180,8 @@ body.selecting #toast{bottom:calc(84px + env(safe-area-inset-bottom))}
         <li>手机和电脑连同一个 Wi-Fi（或电脑连手机热点）</li>
         <li>安卓/iPhone 用相机或浏览器扫码，之后可「添加到主屏幕」</li>
         <li>两台手机都扫码，就能手机↔手机互传</li>
-        <li>直接把文件拖进这个页面，或 Ctrl+V 粘贴，即可发给手机</li>
+        <li>点「选择文件」直接分享电脑上的原文件，不复制、不占空间（拖进页面或粘贴的会复制一份）</li>
+        <li>用完点最下面的「用完清空」，收到的文件和文字一次删干净</li>
       </ul>
     </div>
 
@@ -1065,6 +1205,12 @@ body.selecting #toast{bottom:calc(84px + env(safe-area-inset-bottom))}
       <div class="card">
         <h2><span>共享文件 <span id="count"></span></span><button class="ghost sm hide" id="selAll">全选</button></h2>
         <ul class="list" id="files"></ul>
+      </div>
+
+      <div class="card hide" id="clearCard">
+        <h2>用完清空</h2>
+        <p class="hint" id="clearHint"></p>
+        <button class="danger" id="clearAll">清空</button>
       </div>
     </div>
   </div>
@@ -1141,7 +1287,7 @@ function render(st){
     const acts=el('div',{class:'acts'});
     if(PREVIEW.test(f.name)) acts.append(el('a',{class:'btn ghost sm',href:href+'?inline=1&v='+f.t,target:'_blank'},'打开'));
     if(!(isLocal && platform==='android')) acts.append(el('a',{class:'btn sm',href:href,download:f.name},'下载'));
-    const del=el('button',{class:'danger sm rowdel'},'删除');
+    const del=el('button',{class:'danger sm rowdel'}, f.kind==='link' ? '移除' : '删除');   // 原位置分享：只取消分享
     armButton(del, async()=>{ await post('/api/delete',{name:f.name}); refresh(); });
     acts.append(del);
     const meta=el('div',{class:'meta',onclick:()=>{ sel.has(f.name)? sel.delete(f.name) : sel.add(f.name); selUpdate(); }},
@@ -1149,7 +1295,7 @@ function render(st){
     const li=el('li',{class:'item'}, ck, ico, meta, acts); li.dataset.n=f.name;
     fl.append(li);
   }
-  selUpdate();
+  selUpdate(); clearUpdate(st);
   const tl=$('#texts'); tl.replaceChildren();
   for(const t of st.texts){
     const del=el('button',{class:'danger sm'},'删除');
@@ -1176,7 +1322,24 @@ function selUpdate(){
   $('#selInfo').replaceChildren('已选 ', el('b',{},String(n)), ' 个 · '+fmtSize(bytes));
   $('#selDl').classList.toggle('hide', isLocal && platform==='android');   // 本机就是安卓：文件已经在手机上了
   $('#selDl').textContent = n>1 ? '打包下载' : '下载';
+  const allLinks = n && files.every(f=>!sel.has(f.name) || f.kind==='link');
+  const d=$('#selDel'); d.dataset.label = allLinks ? '移除' : '删除';
+  if(!d.classList.contains('armed')) d.textContent=d.dataset.label;
 }
+// ---------- 用完清空
+function clearUpdate(st){
+  const own=st.files.filter(f=>f.kind!=='other'), bytes=own.reduce((a,f)=>a+(f.kind==='recv'?f.size:0),0);
+  const n=own.length, m=st.texts.length, parts=[];
+  if(n) parts.push(n+' 个文件'+(bytes?'（释放 '+fmtSize(bytes)+'）':''));
+  if(m) parts.push(m+' 条文字');
+  $('#clearCard').classList.toggle('hide', !n && !m);
+  $('#clearHint').textContent='一次删掉快传收到和发出的 '+parts.join('、')+'。电脑上直接分享的原文件、你自己放进保存文件夹的其他文件都不会被删。';
+}
+armButton($('#clearAll'), async()=>{
+  try{ const r=await (await post('/api/clear',{})).json();
+    sel.clear(); toast('已清空：'+r.files+' 个文件、'+r.texts+' 条文字'); last=''; refresh();
+  }catch(e){ toast('清空失败'); }
+});
 $('#selAll').onclick=()=>{ if(sel.size===files.length) sel.clear(); else files.forEach(f=>sel.add(f.name)); selUpdate(); };
 $('#selNone').onclick=()=>{ sel.clear(); selUpdate(); };
 armButton($('#selDel'), async()=>{
@@ -1279,6 +1442,15 @@ async function upload(j){
 }
 window.addEventListener('beforeunload', e=>{ if((active||queue.length) && !leaving){ e.preventDefault(); e.returnValue=''; } });
 $('#pick').addEventListener('change', e=>{ addFiles(e.target.files); e.target.value=''; });
+$('#pick').parentElement.addEventListener('click', async e=>{
+  if(!(isLocal && platform==='windows')) return;     // 电脑本机：不走浏览器上传（那样会复制一份）
+  e.preventDefault();
+  toast('请在弹出的窗口里选择文件（可以多选）');
+  try{ const r=await (await post('/api/pick-files',{})).json();
+    if(r.ok && r.added.length){ toast('已分享 '+r.added.length+' 个文件，原文件不复制'); last=''; refresh(); }
+    else if(r.error) toast(r.error);
+  }catch(err){ toast('打开选择窗口失败'); }
+});
 
 const drop=$('#drop');
 ['dragenter','dragover'].forEach(ev=>document.addEventListener(ev,e=>{ e.preventDefault(); drop.classList.add('over'); }));
@@ -1319,6 +1491,7 @@ if(isLocal){
       $('#tipsPhone').classList.toggle('hide', !phone); $('#tipsPc').classList.toggle('hide', phone);
       $('.locbtns').classList.toggle('hide', phone);
       $('#pcpanel h2').textContent = phone ? '另一台手机扫码连接' : '手机扫码连接';
+      if(!phone) $('#dropHint').textContent='点「选择文件」直接分享原文件，不占额外空间 · 拖进来或 Ctrl+V 粘贴的会复制一份到保存位置';
       last=''; refresh();
     } }catch(e){} };
   loadInfo(); setInterval(loadInfo, 10000);

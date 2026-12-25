@@ -531,6 +531,35 @@ public final class HttpServer {
                         json(r, 200, ok());
                         return;
                     }
+                    case "/api/clear": {                 // 用完清空：快传收到/发出的文件 + 全部文字
+                        readBody(r, 1 << 20);
+                        int n = 0, tn;
+                        long bytes = 0;
+                        for (Map<String, Object> f : listFiles()) {
+                            if (!"recv".equals(f.get("kind"))) continue;
+                            File ff = new File(host.shareDir(), (String) f.get("name"));
+                            long sz = ff.length();
+                            if (ff.delete()) {
+                                n++;
+                                bytes += sz;
+                                host.onFileChanged(ff);
+                                synchronized (lock) { meta.remove(f.get("name")); }
+                            }
+                        }
+                        synchronized (lock) {
+                            tn = texts.size();
+                            texts.clear();
+                            save("meta.json", meta);
+                            save("texts.json", texts);
+                        }
+                        Map<String, Object> m = ok();
+                        m.put("files", n);
+                        m.put("bytes", bytes);
+                        m.put("texts", tn);
+                        json(r, 200, m);
+                        host.log("已清空 " + n + " 个文件、" + tn + " 条文字");
+                        return;
+                    }
                     case "/api/text": {
                         String t = str(Json.obj(readBody(r, 2 << 20)).get("text"));
                         if (!t.trim().isEmpty()) {
@@ -601,6 +630,7 @@ public final class HttpServer {
                 }
                 m.put("t", t);
                 m.put("from", from);
+                m.put("kind", mi instanceof Map ? "recv" : "other");   // recv = 快传收到/发出的（用完清空会删）
                 out.add(m);
             }
         }

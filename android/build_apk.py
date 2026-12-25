@@ -16,7 +16,7 @@ ANDROID_JAR = os.path.join(SDK, "platforms", "android-34", "android.jar")
 OUT = os.path.join(HERE, "out")
 KEYSTORE = os.path.join(HERE, "quicktransfer.keystore")   # 以后升级必须用同一个签名，请勿删除
 STOREPASS = "quicktransfer"
-VERSION_CODE, VERSION_NAME = "3", "1.2"
+VERSION_CODE, VERSION_NAME = "4", "1.3"
 
 env = dict(os.environ, JAVA_HOME=JDK, PATH=os.path.join(JDK, "bin") + os.pathsep + os.environ.get("PATH", ""))
 
